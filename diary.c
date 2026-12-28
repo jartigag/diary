@@ -1,5 +1,7 @@
 #include "diary.h"
 #include <signal.h>
+#include <stdio.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -9,6 +11,8 @@ struct tm today;
 struct tm curs_date;
 struct tm cal_start;
 struct tm cal_end;
+
+int wait_child(pid_t pid);
 
 void setup_cal_timeframe()
 {
@@ -142,13 +146,44 @@ void display_entry(char* dir, size_t dir_size, struct tm* date, WINDOW* win, int
 
     wclear(win);
 
-    FILE* fp =  fopen(path, "r");
-    if (fp != NULL) {
-        while(fgets(buff, width, fp) != NULL) {
-            mvwprintw(win, i, 0, "%s", buff);
-            i++;
+    if (access(path, F_OK) == 0) {
+        // never prompt while navigating: show the entry only if
+        // gpg-agent already has its passphrase cached
+        int fd[2];
+        if (pipe(fd) == -1)
+            return;
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            dup2(fd[1], STDOUT_FILENO);
+            close(fd[0]);
+            close(fd[1]);
+            if (freopen("/dev/null", "w", stderr) == NULL)
+                _exit(127);
+            execlp("gpg", "gpg", "--batch", "--quiet", "--pinentry-mode",
+                   "error", "-d", path, (char*)NULL);
+            _exit(127);
         }
-        fclose(fp);
+        close(fd[1]);
+
+        FILE* fp = fdopen(fd[0], "r");
+        if (fp != NULL) {
+            while (fgets(buff, width, fp) != NULL) {
+                buff[strcspn(buff, "\r\n")] = '\0';
+                mvwprintw(win, i, 0, "%s", buff);
+                i++;
+            }
+            fclose(fp);
+        } else {
+            close(fd[0]);
+        }
+
+        if (pid == -1 || wait_child(pid) != 0) {
+            wclear(win);
+            mvwaddstr(win, 0, 0, "[encrypted: press p to unlock]");
+        }
+    } else {
+        mvwaddstr(win, 0, 0, "[no entry: press e to write]");
     }
 
     wrefresh(win);
@@ -209,44 +244,123 @@ void fpath(char* dir, size_t dir_size, struct tm* date, char* rpath, size_t rpat
     get_date_str(date, dstr, sizeof dstr);
 
     // append date to the result path
-    if (strlen(rpath) + strlen(dstr) > rpath_size) {
+    if (strlen(rpath) + strlen(dstr) + strlen(".gpg") + 1 > rpath_size) {
         fprintf(stderr, "File path too long");
         rpath == NULL;
         return;
     }
     strcat(rpath, dstr);
+    strcat(rpath, ".gpg");
+}
+
+int wait_child(pid_t pid)
+{
+    int status, r;
+    do {
+        r = waitpid(pid, &status, 0);
+    } while (r == -1 && errno == EINTR);
+
+    if (r == -1 || !WIFEXITED(status))
+        return -1;
+    return WEXITSTATUS(status);
+}
+
+/* Run a program in the foreground, ignoring SIGINT/SIGQUIT meanwhile */
+int run(char* const argv[])
+{
+    void (*old_int)(int) = signal(SIGINT, SIG_IGN);
+    void (*old_quit)(int) = signal(SIGQUIT, SIG_IGN);
+
+    int ret = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGINT, old_int);
+        signal(SIGQUIT, old_quit);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (pid > 0)
+        ret = wait_child(pid);
+
+    signal(SIGINT, old_int);
+    signal(SIGQUIT, old_quit);
+    return ret;
 }
 
 int open_editor(const char* path)
 {
     const char* editor = getenv("EDITOR");
-    if (editor == NULL || *editor == '\0')
+    if (editor == NULL || *editor == '\0') {
+        fprintf(stderr, "'EDITOR' environment variable not set\n");
         return -1;
+    }
 
     char script[150];
     int n = snprintf(script, sizeof script, "%s \"$1\"", editor);
     if (n < 0 || (size_t)n >= sizeof script)
         return -1;
 
-    pid_t pid = fork();
-    if (pid == -1)
-        return -1;
-    if (pid == 0) {
-        execl("/bin/sh", "sh", "-c", script, "sh", path, (char*)NULL);
-        _exit(127);
+    char* argv[] = {"sh", "-c", script, "sh", (char*)path, NULL};
+    return run(argv);
+}
+
+/* Decrypt 'path' into a private temp file, edit it and encrypt it back.
+ * The original is only replaced if every step succeeds. */
+void edit_entry(const char* path)
+{
+    const char* tmpdir = getenv("XDG_RUNTIME_DIR");
+    if (tmpdir == NULL)
+        tmpdir = "/tmp";
+
+    char plain[200], enc[110];
+    snprintf(plain, sizeof plain, "%s/diary-XXXXXX", tmpdir);
+    snprintf(enc, sizeof enc, "%s.new", path);
+
+    int fd = mkstemp(plain);
+    if (fd == -1) {
+        perror("mkstemp");
+        return;
+    }
+    close(fd);
+
+    bool exists = access(path, F_OK) == 0;
+    char* dec_argv[] = {"gpg", "--quiet", "--yes", "-o", plain,
+                        "-d", (char*)path, NULL};
+    if (exists && run(dec_argv) != 0) {
+        fprintf(stderr, "Decryption failed, entry left untouched\n");
+        unlink(plain);
+        sleep(2);
+        return;
     }
 
-    void (*old_int)(int) = signal(SIGINT, SIG_IGN);
-    void (*old_quit)(int) = signal(SIGQUIT, SIG_IGN);
+    struct stat before, after;
+    bool ok = stat(plain, &before) == 0 && open_editor(plain) == 0
+              && stat(plain, &after) == 0;
 
-    int status, r;
-    do {
-        r = waitpid(pid, &status, 0);
-    } while (r == -1 && errno == EINTR);
+    // skip unchanged entries and new empty ones
+    bool changed = ok && (before.st_ino != after.st_ino
+                          || before.st_size != after.st_size
+                          || before.st_mtim.tv_sec != after.st_mtim.tv_sec
+                          || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec);
+    if (changed && (exists || after.st_size > 0)) {
+        char* enc_argv[] = {"gpg", "--yes", "-o", enc, "-c", plain, NULL};
+        if (run(enc_argv) != 0 || rename(enc, path) != 0) {
+            unlink(enc);
+            fprintf(stderr, "Encryption failed. Your text is in %s\n"
+                            "Press Enter to continue\n", plain);
+            getchar();
+            return;
+        }
+    }
+    unlink(plain);
+}
 
-    signal(SIGINT, old_int);
-    signal(SIGQUIT, old_quit);
-    return r == -1 ? -1 : status;
+/* Ask for the passphrase so that gpg-agent caches it */
+void unlock_entry(const char* path)
+{
+    char* argv[] = {"gpg", "--quiet", "--yes", "-o", "/dev/null",
+                    "-d", (char*)path, NULL};
+    run(argv);
 }
 
 int main(int argc, char** argv) {
@@ -291,6 +405,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "The directory '%s' could not be opened\n", diary_dir);
         return 1;
     }
+
+    // needed by terminal pinentry programs
+    char* tty = ttyname(STDIN_FILENO);
+    if (tty != NULL)
+        setenv("GPG_TTY", tty, 1);
 
     setup_cal_timeframe();
 
@@ -434,26 +553,38 @@ int main(int argc, char** argv) {
                     curs_set(0);
                 }
                 break;
-            // edit/create a diary entry
+            // edit/create a diary entry, or unlock its preview
             case 'e':
-            case '\n': {
+            case '\n':
+            case 'p': {
                 char path[100];
                 fpath(diary_dir, strlen(diary_dir), &curs_date, path, sizeof path);
+                if (ch == 'p' && !date_has_entry(diary_dir, strlen(diary_dir), &curs_date))
+                    break;
 
-                curs_set(1);
-                open_editor(path);
-                curs_set(0);
+                // leave curses so that editor and pinentry own the terminal
+                def_prog_mode();
+                endwin();
+                if (ch == 'p')
+                    unlock_entry(path);
+                else
+                    edit_entry(path);
+                reset_prog_mode();
+                clearok(curscr, TRUE);
+                refresh();
                 keypad(cal, TRUE);
+                touchwin(wdays);
+                wrefresh(wdays);
 
                 // mark newly created entry
                 if (date_has_entry(diary_dir, strlen(diary_dir), &curs_date)) {
                     atrs = winch(cal) & A_ATTRIBUTES;
                     wchgat(cal, 2, atrs | A_BOLD, 0, NULL);
-
-                    // refresh the calendar to add highlighting
-                    prefresh(cal, pad_pos, 0, 1, ASIDE_WIDTH,
-                             LINES - 1, ASIDE_WIDTH + CAL_WIDTH);
                 }
+                prefresh(aside, pad_pos, 0, 1, 0, LINES - 1, ASIDE_WIDTH);
+                prefresh(cal, pad_pos, 0, 1, ASIDE_WIDTH,
+                         LINES - 1, ASIDE_WIDTH + CAL_WIDTH);
+                mv_valid = true;
                 break;
             }
         }
