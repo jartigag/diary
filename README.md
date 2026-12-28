@@ -40,6 +40,7 @@ This is a text based diary, inspired by [khal](https://github.com/pimutils/khal)
     ```
     e, Enter  Edit the current entry
     d, x      Delete/remove current entry
+    p         Ask for passphrase to unlock current entry
     t         Jump to today
     s         Jump to specific day
 
