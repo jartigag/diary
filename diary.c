@@ -1,4 +1,7 @@
 #include "diary.h"
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 int cy, cx;
 time_t raw_time;
@@ -142,50 +145,13 @@ void display_entry(char* dir, size_t dir_size, struct tm* date, WINDOW* win, int
     FILE* fp =  fopen(path, "r");
     if (fp != NULL) {
         while(fgets(buff, width, fp) != NULL) {
-            mvwprintw(win, i, 0, buff);
+            mvwprintw(win, i, 0, "%s", buff);
             i++;
         }
         fclose(fp);
     }
 
     wrefresh(win);
-}
-
-void edit_cmd(char* dir, size_t dir_size, struct tm* date, char* rcmd, size_t rcmd_size)
-{
-    // get editor from environment
-    char* editor = getenv("EDITOR");
-    if (editor == NULL) {
-        fprintf(stderr, "'EDITOR' environment variable not set");
-        rcmd = NULL;
-        return;
-    }
-
-    // set the edit command to env editor
-    if (strlen(editor) + 2 > rcmd_size) {
-        fprintf(stderr, "Binary path of default editor too long");
-        rcmd = NULL;
-        return;
-    }
-    strcpy(rcmd, editor);
-    strcat(rcmd, " ");
-
-    // get path of entry
-    char path[100];
-    fpath(dir, dir_size, date, path, sizeof path);
-
-    if (path == NULL) {
-        fprintf(stderr, "Error while retrieving file path for editing");
-        rcmd = NULL;
-        return;
-    }
-
-    // concatenate editor command with entry path
-    if (strlen(rcmd) + strlen(path) + 1 > rcmd_size) {
-        fprintf(stderr, "Edit command too long");
-        return;
-    }
-    strcat(rcmd, path);
 }
 
 bool date_has_entry(char* dir, size_t dir_size, struct tm* i)
@@ -249,6 +215,38 @@ void fpath(char* dir, size_t dir_size, struct tm* date, char* rpath, size_t rpat
         return;
     }
     strcat(rpath, dstr);
+}
+
+int open_editor(const char* path)
+{
+    const char* editor = getenv("EDITOR");
+    if (editor == NULL || *editor == '\0')
+        return -1;
+
+    char script[150];
+    int n = snprintf(script, sizeof script, "%s \"$1\"", editor);
+    if (n < 0 || (size_t)n >= sizeof script)
+        return -1;
+
+    pid_t pid = fork();
+    if (pid == -1)
+        return -1;
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", script, "sh", path, (char*)NULL);
+        _exit(127);
+    }
+
+    void (*old_int)(int) = signal(SIGINT, SIG_IGN);
+    void (*old_quit)(int) = signal(SIGQUIT, SIG_IGN);
+
+    int status, r;
+    do {
+        r = waitpid(pid, &status, 0);
+    } while (r == -1 && errno == EINTR);
+
+    signal(SIGINT, old_int);
+    signal(SIGQUIT, old_quit);
+    return r == -1 ? -1 : status;
 }
 
 int main(int argc, char** argv) {
@@ -332,10 +330,8 @@ int main(int argc, char** argv) {
         // new_date represents the desired date the user wants to go_to(),
         // which may not be a feasible date at all
         new_date = curs_date;
-        char ecmd[150];
         char pth[100];
         char dstr[16];
-        edit_cmd(diary_dir, strlen(diary_dir), &new_date, ecmd, sizeof ecmd);
 
         switch(ch) {
             // basic movements
@@ -440,24 +436,26 @@ int main(int argc, char** argv) {
                 break;
             // edit/create a diary entry
             case 'e':
-            case '\n':
-                if (ecmd) {
-                    curs_set(1);
-                    system(ecmd);
-                    curs_set(0);
-                    keypad(cal, TRUE);
+            case '\n': {
+                char path[100];
+                fpath(diary_dir, strlen(diary_dir), &curs_date, path, sizeof path);
 
-                    // mark newly created entry
-                    if (date_has_entry(diary_dir, strlen(diary_dir), &curs_date)) {
-                        atrs = winch(cal) & A_ATTRIBUTES;
-                        wchgat(cal, 2, atrs | A_BOLD, 0, NULL);
+                curs_set(1);
+                open_editor(path);
+                curs_set(0);
+                keypad(cal, TRUE);
 
-                        // refresh the calendar to add highlighting
-                        prefresh(cal, pad_pos, 0, 1, ASIDE_WIDTH,
-                                 LINES - 1, ASIDE_WIDTH + CAL_WIDTH);
-                    }
+                // mark newly created entry
+                if (date_has_entry(diary_dir, strlen(diary_dir), &curs_date)) {
+                    atrs = winch(cal) & A_ATTRIBUTES;
+                    wchgat(cal, 2, atrs | A_BOLD, 0, NULL);
+
+                    // refresh the calendar to add highlighting
+                    prefresh(cal, pad_pos, 0, 1, ASIDE_WIDTH,
+                             LINES - 1, ASIDE_WIDTH + CAL_WIDTH);
                 }
                 break;
+            }
         }
 
         if (mv_valid) {
